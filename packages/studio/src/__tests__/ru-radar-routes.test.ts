@@ -73,6 +73,72 @@ describe("Russian radar routes", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("includes genre dynamics from the nearest older litmarket snapshot in the prompt", async () => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    const love = (booksCount: number) => ({ source: "litmarket", status: "ok", items: [{ source: "litmarket", genre: "Любовные романы", booksCount, metric: "published_books", url: "https://litmarket.ru/books/genres/love" }] });
+    await writeFile(join(dir, "snapshot-2026-10-23T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-23T00:00:00.000Z", market: "ru", sources: [love(53734)] }), "utf-8");
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-25T00:00:00.000Z", market: "ru", sources: [love(58811)] }), "utf-8");
+    let prompt = "";
+    vi.stubGlobal("fetch", vi.fn(async (_input: unknown, init?: RequestInit) => {
+      prompt = JSON.parse(String(init?.body)).messages[0].content;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "Любовные романы: 53 734 → 58 811 (+5077; 9,45%). Дата: 25.10.2026. Источник: https://litmarket.ru/books/genres/love." } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const app = createStudioServer({} as never, root);
+    const res = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(prompt).toContain("Дата снимка: 25.10.2026.");
+    expect(prompt).toContain("снимком от 23.10.2026");
+    expect(prompt).toContain("Любовные романы: 53734 → 58811 (+5077; 9,45%)");
+    expect(prompt).toContain("изменение числа произведений в каталоге");
+    expect(prompt).not.toMatch(/JSON|status|published_books|listing_position|UTC|ISO|\bok\b/);
+  });
+
+  it("omits dynamics and forbids it when there is no previous snapshot", async () => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-25T00:00:00.000Z", market: "ru", sources: sourceItems }), "utf-8");
+    let prompt = "";
+    vi.stubGlobal("fetch", vi.fn(async (_input: unknown, init?: RequestInit) => {
+      prompt = JSON.parse(String(init?.body)).messages[0].content;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "Каталог: 50 379 произведений, дата 25.10.2026. Источник: https://litmarket.ru/books/genres/fantasy." } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const app = createStudioServer({} as never, root);
+    const res = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(prompt).toContain("Динамики нет: не выдумывай динамику");
+    expect(prompt).not.toContain("Динамика по сравнению");
+  });
+
+  it("skips corrupted and non-litmarket snapshots when finding the previous snapshot", async () => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    const love = (booksCount: number) => ({ source: "litmarket", status: "ok", items: [{ source: "litmarket", genre: "Любовные романы", booksCount, metric: "published_books", url: "https://litmarket.ru/books/genres/love" }] });
+    await writeFile(join(dir, "snapshot-2026-10-23T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-23T00:00:00.000Z", market: "ru", sources: [love(53734)] }), "utf-8");
+    await writeFile(join(dir, "snapshot-2026-10-24T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-24T00:00:00.000Z", market: "ru", sources: [{ source: "litnet", status: "ok", items: [{ title: "Книга", rank: 1, url: "https://litnet.com/ru/book/a-b1" }] }, { source: "litmarket", status: "error", items: [] }] }), "utf-8");
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), "{broken", "utf-8");
+    await writeFile(join(dir, "snapshot-2026-10-26T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-26T00:00:00.000Z", market: "ru", sources: [love(58811)] }), "utf-8");
+    let prompt = "";
+    vi.stubGlobal("fetch", vi.fn(async (_input: unknown, init?: RequestInit) => {
+      prompt = JSON.parse(String(init?.body)).messages[0].content;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "Любовные романы: 53 734 → 58 811 (+5077; 9,45%). Источник: https://litmarket.ru/books/genres/love." } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const app = createStudioServer({} as never, root);
+    const res = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(prompt).toContain("снимком от 23.10.2026");
+    expect(prompt).toContain("Любовные романы: 53734 → 58811 (+5077; 9,45%)");
+  });
+
   it("returns 422 when every snapshot is invalid or has no data, 400 without files", async () => {
     const app = createStudioServer({} as never, root);
     expect((await app.request("/api/v1/radar/ru/analyze", { method: "POST" })).status).toBe(400);

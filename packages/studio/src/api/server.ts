@@ -18,6 +18,7 @@ import {
   fetchLitmarketGenres,
   fetchLitnetPopular,
   fetchAuthorTodayMonthly,
+  compareRussianMarketSnapshots,
   validateRussianMarketReport,
   createLLMClient,
   createLogger,
@@ -2062,6 +2063,13 @@ function radarTimestampForFilename(value: string | undefined): string {
   const date = value ? new Date(value) : new Date();
   const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
   return safeDate.toISOString().replace(/[:.]/g, "-");
+}
+
+function formatRadarPromptDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${pad(date.getUTCDate())}.${pad(date.getUTCMonth() + 1)}.${date.getUTCFullYear()}`;
 }
 
 async function saveRadarScan(root: string, result: unknown): Promise<string> {
@@ -6411,13 +6419,20 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
         });
       };
       let current: RuSnapshot | undefined;
+      let previous: RuSnapshot | undefined;
       for (const name of files) {
         try {
           const parsed = JSON.parse(await readFile(join(directory, name), "utf-8")) as unknown;
           if (!isRuSnapshot(parsed)) continue;
-          if (!parsed.sources.some((source) => source.status === "ok" && Array.isArray(source.items) && source.items.length > 0)) continue;
-          current = parsed;
-          break;
+          if (!current) {
+            if (!parsed.sources.some((source) => source.status === "ok" && Array.isArray(source.items) && source.items.length > 0)) continue;
+            current = parsed;
+            continue;
+          }
+          if (parsed.sources.some((source) => source.source === "litmarket" && source.status === "ok" && Array.isArray(source.items) && source.items.length > 0)) {
+            previous = parsed;
+            break;
+          }
         } catch {
           // Corrupted or partially written snapshot — try the next one.
         }
@@ -6431,6 +6446,27 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
             ? { genre: entry.genre, booksCount: entry.booksCount, metric: entry.metric, url: entry.url }
             : { title: entry.title, author: entry.author, rank: entry.rank, metric: entry.metric, url: entry.url };
         }) : [] }));
+      const changes = previous ? compareRussianMarketSnapshots(previous, current).slice(0, 10) : [];
+      const hasDynamics = changes.length > 0;
+      const sourceLines = data.flatMap((source) => {
+        const name = source.source === "litmarket" ? "Литмаркет" : source.source === "litnet" ? "Литнет" : source.source === "author-today" ? "Author.Today" : source.source;
+        if (source.status !== "ok") return [`${name}: данные недоступны.`];
+        const entries = source.items.filter((item): item is NonNullable<typeof item> => item !== null);
+        if (source.source === "litmarket") {
+          return [`${name} — число произведений в каталоге по жанрам:`, ...entries.map((item) => `- ${String(item.genre)}: ${String(item.booksCount)} произведений — ${String(item.url)}`)];
+        }
+        return [`${name} — позиции в списке (не продажи):`, ...entries.map((item) => `- ${String(item.rank)}. ${String(item.title)} — ${String(item.author)} — ${String(item.url)}`)];
+      });
+      const changesBlock = hasDynamics
+        ? `Динамика по сравнению со снимком от ${formatRadarPromptDate(previous!.timestamp)} (изменение числа произведений в каталоге, не спрос и не продажи):\n${changes.map((change) => `- ${change.genre}: ${change.previous} → ${change.current} (${change.delta > 0 ? "+" : ""}${change.delta}${change.percent === null ? "" : `; ${String(change.percent).replace(".", ",")}%`}), ${change.url}`).join("\n")}\nДинамику бери только из этих изменений, числа переноси точно как в данных, не округляй и не придумывай новые. Это изменение числа произведений в каталоге, а не спрос или продажи.`
+        : "Динамики нет: не выдумывай динамику, не сравнивай снимки и не пиши о росте или падении.";
+      const prompt = `Составь на русском отчёт НЕ БОЛЕЕ 180 слов для авторов о российском книжном рынке. Используй только проверяемые факты ниже; ограничения, гипотезы и идеи авторам выдели отдельно. Не выдумывай продажи, выручку, просмотры, спрос и ссылки. Количество книг — предложение в каталоге; позиции в списках — не продажи. Укажи 1–2 ссылки из фактов. Не пересказывай все записи. Пиши обычным русским языком, без служебных слов и названий полей. Площадки называй так: Литмаркет, Литнет, Author.Today. Даты пиши в виде ДД.ММ.ГГГГ.
+
+Дата снимка: ${formatRadarPromptDate(current.timestamp)}.
+
+${sourceLines.join("\n")}
+
+${changesBlock}`;
       const config = await loadCurrentProjectConfig();
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(new Error("Russian market analysis timed out")), 90_000);
@@ -6438,12 +6474,16 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       try {
         response = await withTimeout(chatCompletion(createLLMClient(config.llm), config.llm.model, [{
           role: "user",
-          content: `Составь на русском отчёт НЕ БОЛЕЕ 180 слов. Только проверяемые факты из JSON, ограничения, отдельно гипотезы и идеи авторам. Не выдумывай продажи, выручку, просмотры, спрос, динамику и ссылки. Количество книг — предложение; позиции — не продажи. Укажи 1–2 URL из JSON. Не пересказывай все записи. Дата: ${current.timestamp}. Данные: ${JSON.stringify(data)}`,
+          content: prompt,
         }], { maxTokens: 6000, retry: false, signal: controller.signal }), 90_000, "Russian market analysis");
       } finally {
         clearTimeout(timeoutTimer);
       }
-      const report = validateRussianMarketReport(response.content, { timestamp: current.timestamp, data });
+      const report = validateRussianMarketReport(response.content, {
+        timestamp: current.timestamp,
+        data,
+        ...(hasDynamics ? { previousTimestamp: previous!.timestamp, changes } : {}),
+      });
       return c.json({ report, model: config.llm.model, timestamp: current.timestamp });
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);

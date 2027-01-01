@@ -9,6 +9,23 @@ const facts = {
   ],
 };
 
+const trendFacts = {
+  timestamp: "2026-10-25T10:30:45.123Z",
+  previousTimestamp: "2026-10-24T00:00:00.000Z",
+  data: [
+    { source: "litmarket", status: "ok", items: [
+      { genre: "Любовные романы", booksCount: 58811, metric: "published_books", url: "https://litmarket.ru/books/genres/love" },
+      { genre: "Фантастика", booksCount: 50379, metric: "published_books", url: "https://litmarket.ru/books/genres/fantasy" },
+    ] },
+    { source: "author-today", status: "ok", items: [
+      { title: "Книга", author: "Автор", rank: 30, metric: "listing_position", url: "https://author.today/work/123" },
+    ] },
+  ],
+  changes: [
+    { genre: "Любовные романы", previous: 53734, current: 58811, delta: 5077, percent: 9.45, url: "https://litmarket.ru/books/genres/love" },
+  ],
+};
+
 describe("Russian market AI report grounding", () => {
   it.each([
     "Дата: 2026-10-25T10:30:45.123Z. Фэнтези: 50379.",
@@ -53,5 +70,33 @@ describe("Russian market AI report grounding", () => {
 
   it("accepts hypotheses without invented numeric demand", () => {
     expect(validateRussianMarketReport("Гипотеза: спрос может быть выше. Доказательств нет.", facts)).toContain("Гипотеза");
+  });
+
+  it.each([
+    "Любовные романы: 53 734 → 58 811 (+5077; 9,45%)",
+    "Любовные романы: 53 734 → 58 811 (+5077; 9.45%)",
+    "Любовные романы: 53 734 → 58 811 (+5077; -9,45%)",
+    "Снимок от 24.10.2026: 53 734 → 58 811, 9,45%.",
+  ])("accepts percentages from provided genre changes: %s", (report) => {
+    expect(validateRussianMarketReport(report, trendFacts)).toBe(report.trim());
+  });
+
+  it.each([
+    "Любовные романы: 9,46%",
+    "Доля рынка 30%",
+    "спрос вырос на 30%",
+    "спрос вырос на 9,45%",
+    "продажи выросли на 9,45%",
+  ])("rejects unsupported or demand/sales percentage: %s", (report) => {
+    expect(() => validateRussianMarketReport(report, trendFacts)).toThrow("неподтверждённые");
+  });
+
+  it("accepts local and UTC date of the same timestamp", () => {
+    const crossDay = { ...facts, timestamp: "2026-10-25T23:30:00.000Z" };
+    const local = new Date(crossDay.timestamp);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const localDate = `${pad(local.getDate())}.${pad(local.getMonth() + 1)}.${local.getFullYear()}`;
+    expect(validateRussianMarketReport("Дата: 25.10.2026.", crossDay)).toContain("25.10.2026");
+    expect(validateRussianMarketReport(`Дата: ${localDate}.`, crossDay)).toContain(localDate);
   });
 });
