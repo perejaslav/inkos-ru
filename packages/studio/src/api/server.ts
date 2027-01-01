@@ -2072,6 +2072,73 @@ function formatRadarPromptDate(value: string): string {
   return `${pad(date.getUTCDate())}.${pad(date.getUTCMonth() + 1)}.${date.getUTCFullYear()}`;
 }
 
+function collectRadarErrorText(error: unknown, depth = 0): string {
+  if (!error || depth > 4) return "";
+  if (typeof error === "string") return error;
+  if (error instanceof Error) {
+    const extra = error as Error & { code?: unknown; cause?: unknown };
+    return [error.name, error.message, typeof extra.code === "string" ? extra.code : "", collectRadarErrorText(extra.cause, depth + 1)]
+      .filter(Boolean).join(" ");
+  }
+  if (typeof error === "object") {
+    const entry = error as { message?: unknown; code?: unknown; cause?: unknown };
+    return [typeof entry.message === "string" ? entry.message : "", typeof entry.code === "string" ? entry.code : "", collectRadarErrorText(entry.cause, depth + 1)]
+      .filter(Boolean).join(" ");
+  }
+  return String(error);
+}
+
+function redactRadarSecrets(text: string, secret = ""): string {
+  let out = text;
+  if (secret) out = out.split(secret).join("***");
+  return out
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, "***")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***")
+    .replace(/\b(api[_-]?key|token|authorization)\b(\s*[:=]\s*)[^\s,;"']+/gi, "$1$2***");
+}
+
+function logRussianRadarError(scope: string, error: unknown, secret = ""): void {
+  console.error(`[${scope}] ${redactRadarSecrets(collectRadarErrorText(error), secret)}`);
+}
+
+function formatRussianRadarAnalyzeError(error: unknown): string {
+  const raw = collectRadarErrorText(error);
+  const text = raw.toLowerCase();
+  if (/timed? ?out|timeout|etimedout|abort|超时/.test(text)) {
+    return "Сервис языковой модели не ответил вовремя. Попробуйте позже.";
+  }
+  if (/401|403|unauthori[sz]ed|forbidden|api[ _-]?key|authentication|access denied|permission|未授权|请求被拒绝|无效|过期/.test(text)) {
+    return "Ошибка доступа к сервису языковой модели. Проверьте API-ключ и права доступа.";
+  }
+  if (/429|rate.?limit|too many requests|quota|请求过多|配额|лимит/.test(text)) {
+    return "Превышен лимит запросов к сервису языковой модели. Попробуйте позже.";
+  }
+  if (/connection|econnrefused|enotfound|fetch failed|terminated|und_err_socket|econnreset|epipe|socket|network|无法连接|getaddrinfo|eai_again/.test(text)) {
+    return "Не удалось подключиться к сервису языковой модели. Проверьте подключение к интернету и адрес сервиса.";
+  }
+  if (/[а-яё]/i.test(raw) && !/[\u4e00-\u9fff]/.test(raw)) return raw;
+  return "Не удалось получить ответ от сервиса языковой модели. Попробуйте позже.";
+}
+
+function formatRussianRadarSourceError(error: unknown): string {
+  const raw = collectRadarErrorText(error);
+  const text = raw.toLowerCase();
+  if (/timed? ?out|timeout|etimedout|abort|超时|deadline/.test(text)) {
+    return "Источник не ответил вовремя. Попробуйте позже.";
+  }
+  if (/connection|econnrefused|enotfound|fetch failed|terminated|und_err_socket|econnreset|epipe|socket|network|无法连接|getaddrinfo|eai_again/.test(text)) {
+    return "Не удалось подключиться к источнику. Проверьте подключение к интернету.";
+  }
+  const http = raw.match(/HTTP\s+(\d{3})/i);
+  if (http) {
+    if (http[1] === "429") return "Источник ограничил частоту запросов (HTTP 429). Попробуйте позже.";
+    if (http[1] === "401" || http[1] === "403") return `Источник отклонил доступ (HTTP ${http[1]}).`;
+    return `Источник временно недоступен (HTTP ${http[1]}).`;
+  }
+  if (/[а-яё]/i.test(raw) && !/[\u4e00-\u9fff]/.test(raw)) return raw;
+  return "Не удалось получить данные из источника. Попробуйте позже.";
+}
+
 async function saveRadarScan(root: string, result: unknown): Promise<string> {
   const radarDir = join(root, "radar");
   await mkdir(radarDir, { recursive: true });
@@ -6333,7 +6400,8 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       const items = await fetchLitmarketGenres();
       return c.json({ items, source: "litmarket", metric: "published_books" });
     } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      logRussianRadarError("radar/ru/litmarket/genres", error);
+      return c.json({ error: formatRussianRadarSourceError(error) }, 502);
     }
   });
   app.get("/api/v1/radar/ru/litnet/popular", async (c) => {
@@ -6341,7 +6409,8 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       const items = await fetchLitnetPopular();
       return c.json({ items, source: "litnet", metric: "listing_position" });
     } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      logRussianRadarError("radar/ru/litnet/popular", error);
+      return c.json({ error: formatRussianRadarSourceError(error) }, 502);
     }
   });
   app.get("/api/v1/radar/ru/author-today/monthly", async (c) => {
@@ -6349,7 +6418,8 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       const items = await fetchAuthorTodayMonthly();
       return c.json({ items, source: "author-today", metric: "listing_position", period: "month" });
     } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      logRussianRadarError("radar/ru/author-today/monthly", error);
+      return c.json({ error: formatRussianRadarSourceError(error) }, 502);
     }
   });
 
@@ -6357,12 +6427,15 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
   app.post("/api/v1/radar/ru/snapshot", async (c) => {
     const sources = await Promise.allSettled([fetchLitmarketGenres(), fetchLitnetPopular(), fetchAuthorTodayMonthly()]);
     const ids = ["litmarket", "litnet", "author-today"] as const;
-    const observations = sources.map((outcome, index) => ({
-      source: ids[index],
-      status: outcome.status === "fulfilled" ? "ok" : "error",
-      items: outcome.status === "fulfilled" ? outcome.value : [],
-      error: outcome.status === "rejected" ? (outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)) : null,
-    }));
+    const observations = sources.map((outcome, index) => {
+      if (outcome.status === "rejected") logRussianRadarError(`radar/ru/snapshot/${ids[index]}`, outcome.reason);
+      return {
+        source: ids[index],
+        status: outcome.status === "fulfilled" ? "ok" : "error",
+        items: outcome.status === "fulfilled" ? outcome.value : [],
+        error: outcome.status === "rejected" ? formatRussianRadarSourceError(outcome.reason) : null,
+      };
+    });
     if (observations.every((source) => source.status === "error")) {
       return c.json({ error: "Все российские источники недоступны", sources: observations }, 502);
     }
@@ -6378,7 +6451,8 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       return c.json(snapshot);
     } catch (error) {
       await rm(tempPath, { force: true }).catch(() => {});
-      return c.json({ error: `Не удалось сохранить снимок: ${String(error)}` }, 500);
+      logRussianRadarError("radar/ru/snapshot/save", error);
+      return c.json({ error: "Не удалось сохранить снимок российского рынка. Проверьте доступ к папке проекта." }, 500);
     }
   });
 
@@ -6392,11 +6466,13 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       return c.json({ items: items.filter((item) => item !== null) });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return c.json({ items: [] });
-      return c.json({ error: String(error) }, 500);
+      logRussianRadarError("radar/ru/history", error);
+      return c.json({ error: "Не удалось загрузить историю снимков российского рынка." }, 500);
     }
   });
 
   app.post("/api/v1/radar/ru/analyze", async (c) => {
+    let llmApiKey = "";
     try {
       const directory = join(root, "radar", "ru");
       let allFiles: string[] = [];
@@ -6468,6 +6544,7 @@ ${sourceLines.join("\n")}
 
 ${changesBlock}`;
       const config = await loadCurrentProjectConfig();
+      llmApiKey = typeof config.llm.apiKey === "string" ? config.llm.apiKey : "";
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(new Error("Russian market analysis timed out")), 90_000);
       let response;
@@ -6479,14 +6556,20 @@ ${changesBlock}`;
       } finally {
         clearTimeout(timeoutTimer);
       }
-      const report = validateRussianMarketReport(response.content, {
-        timestamp: current.timestamp,
-        data,
-        ...(hasDynamics ? { previousTimestamp: previous!.timestamp, changes } : {}),
-      });
+      let report: string;
+      try {
+        report = validateRussianMarketReport(response.content, {
+          timestamp: current.timestamp,
+          data,
+          ...(hasDynamics ? { previousTimestamp: previous!.timestamp, changes } : {}),
+        });
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      }
       return c.json({ report, model: config.llm.model, timestamp: current.timestamp });
     } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      logRussianRadarError("radar/ru/analyze", error, llmApiKey);
+      return c.json({ error: formatRussianRadarAnalyzeError(error) }, 502);
     }
   });
 

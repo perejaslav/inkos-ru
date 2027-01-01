@@ -45,4 +45,42 @@ describe("Russian market sources", () => {
     await expect(fetchLitnetPopular(mock as unknown as typeof fetch)).rejects.toThrow("timeout");
     await expect(fetchAuthorTodayMonthly(mock as unknown as typeof fetch)).rejects.toThrow("timeout");
   });
+  it("keeps source listing positions when Author.Today cards are malformed or duplicated", () => {
+    const card = (id: string, title = `Книга ${id}`) =>
+      `<div class="book-row"><div class="book-title"><a href="/work/${id}">${title}</a></div><div class="book-author">Автор</div></div>`;
+    const html = [
+      card("101"),
+      `<div class="book-row"><div class="book-title">Без ссылки</div></div>`,
+      card("102"),
+      card("101"),
+      card("103"),
+    ].join("");
+    const parsed = parseAuthorTodayMonthly(html, "date");
+    expect(parsed.map((item) => [item.title, item.rank])).toEqual([
+      ["Книга 101", 1], ["Книга 102", 3], ["Книга 103", 5],
+    ]);
+    const many = Array.from({ length: 55 }, (_, index) => card(String(200 + index))).join("");
+    expect(parseAuthorTodayMonthly(many, "date")).toHaveLength(50);
+  });
+  it("keeps source listing positions when Litnet cards are malformed or duplicated", () => {
+    const card = (id: string, title = `Книга ${id}`) =>
+      `<div class="row book-item"><h4 class="book-title"><a href="/ru/book/kniga-${id}-b${id}">${title}</a></h4><a class="author">Автор</a></div>`;
+    const html = [
+      card("1"),
+      `<div class="row book-item"><h4 class="book-title">Без ссылки</h4></div>`,
+      card("2"),
+      card("1"),
+      card("3"),
+    ].join("");
+    const parsed = parseLitnetPopular(html, "date");
+    expect(parsed.map((item) => [item.title, item.rank])).toEqual([
+      ["Книга 1", 1], ["Книга 2", 3], ["Книга 3", 5],
+    ]);
+  });
+  it("decodes common, decimal and hex HTML entities once and survives invalid code points", () => {
+    const title = "&lt;b&gt; &apos;Тест&apos; &laquo;Книга&raquo; &mdash; &ndash; &hellip; &quot;да&quot; &amp;lt; &#1050;&#x43E;&#x434; &nbsp; &#x1F600; &#x110000; &#xD800; &unknown;";
+    const html = `<div class="book-row"><div class="book-title"><a href="/work/123">${title}</a></div></div>`;
+    expect(parseAuthorTodayMonthly(html, "date")[0]?.title)
+      .toBe("<b> 'Тест' «Книга» — – … \"да\" &lt; Код \u{1F600} &#x110000; &#xD800; &unknown;");
+  });
 });

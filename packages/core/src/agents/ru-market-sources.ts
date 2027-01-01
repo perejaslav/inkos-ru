@@ -33,7 +33,7 @@ export function parseAuthorTodayMonthly(html: string, collectedAt: string): Auth
   const blocks = html.split(/<div\s+class=["']book-row["'][^>]*>/i).slice(1);
   const results: AuthorTodayRankedBook[] = [];
   const seen = new Set<string>();
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
     const title = block.match(/<div\s+class=["']book-title["'][^>]*>\s*<a\b[^>]*href=["'](\/work\/\d+)["'][^>]*>([\s\S]*?)<\/a>/i);
     if (!title || seen.has(title[1])) continue;
     const authorBlock = block.match(/<div\s+class=["']book-author["'][^>]*>([\s\S]*?)<\/div>/i);
@@ -42,7 +42,7 @@ export function parseAuthorTodayMonthly(html: string, collectedAt: string): Auth
     seen.add(title[1]);
     results.push({ source: "author-today", title: cleanTitle,
       author: authorBlock ? decodeHtmlText(authorBlock[1]).replace(/\s+,/g, ",") : "",
-      rank: results.length + 1, metric: "listing_position", period: "month",
+      rank: index + 1, metric: "listing_position", period: "month",
       url: `https://author.today${title[1]}`, collectedAt });
     if (results.length >= 50) break;
   }
@@ -59,10 +59,22 @@ export async function fetchAuthorTodayMonthly(fetchImpl: typeof fetch = fetch): 
   return items;
 }
 
+const HTML_ENTITIES: Record<string, string> = {
+  lt: "<", gt: ">", apos: "'", laquo: "«", raquo: "»", mdash: "—", ndash: "–",
+  hellip: "…", quot: '"', amp: "&", nbsp: " ",
+};
+
 function decodeHtmlText(s: string): string {
-  return s.replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;/gi, " ")
-    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"')
-    .replace(/&#(\d+);/g, (_m, n: string) => String.fromCodePoint(Number(n)))
+  return s.replace(/<[^>]*>/g, " ")
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity: string) => {
+      if (entity[0] === "#") {
+        const hex = entity[1]?.toLowerCase() === "x";
+        const code = hex ? Number.parseInt(entity.slice(2), 16) : Number.parseInt(entity.slice(1), 10);
+        if (!Number.isSafeInteger(code) || code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return match;
+        return String.fromCodePoint(code);
+      }
+      return HTML_ENTITIES[entity.toLowerCase()] ?? match;
+    })
     .replace(/\s+/g, " ").trim();
 }
 
@@ -70,7 +82,7 @@ export function parseLitnetPopular(html: string, collectedAt: string): RussianMa
   const blocks = html.split(/<div\b[^>]*class=["'][^"']*\bbook-item\b[^"']*["'][^>]*>/i).slice(1);
   const result: RussianMarketRankedBook[] = [];
   const seen = new Set<string>();
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
     const title = block.match(/<h4\b[^>]*class=["'][^"']*\bbook-title\b[^"']*["'][^>]*>\s*<a\s+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
     if (!title) continue;
     const url = new URL(title[1], "https://litnet.com");
@@ -80,7 +92,7 @@ export function parseLitnetPopular(html: string, collectedAt: string): RussianMa
     if (!cleanTitle) continue;
     seen.add(url.pathname);
     result.push({ source: "litnet", title: cleanTitle, author: author ? decodeHtmlText(author[1]) : "",
-      rank: result.length + 1, metric: "listing_position", url: url.href, collectedAt });
+      rank: index + 1, metric: "listing_position", url: url.href, collectedAt });
     if (result.length >= 50) break;
   }
   return result;

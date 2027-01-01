@@ -200,7 +200,97 @@ describe("Russian radar routes", () => {
     await vi.advanceTimersByTimeAsync(90_000);
     const res = await pending;
     expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error).toContain("не ответил вовремя");
+    expect(body.error).not.toMatch(/timed out|timeout|超时/i);
     expect(seenSignal).toBeInstanceOf(AbortSignal);
     expect(seenSignal?.aborted).toBe(true);
+  });
+
+  it("translates analyze connection errors to Russian and logs the sanitized raw error", async () => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-25T00:00:00.000Z", market: "ru", sources: sourceItems }), "utf-8");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed: Bearer sk-secret123456")));
+    const app = createStudioServer({} as never, root);
+    const res = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error).toContain("Не удалось подключиться");
+    expect(body.error).not.toMatch(/无法|fetch failed|ECONN|sk-secret/i);
+    expect(log).toHaveBeenCalled();
+    const logged = log.mock.calls.map((call) => call.join(" ")).join("\n");
+    expect(logged).not.toContain("fixture");
+    expect(logged).not.toContain("sk-secret123456");
+  });
+
+  it.each([
+    [401, "ключ"],
+    [403, "доступ"],
+    [429, "лимит"],
+  ])("translates analyze HTTP %s errors to Russian", async (status, phrase) => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-25T00:00:00.000Z", market: "ru", sources: sourceItems }), "utf-8");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "failure" } }), { status, headers: { "Content-Type": "application/json" } })));
+    const app = createStudioServer({} as never, root);
+    const res = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error).toContain(phrase);
+    expect(body.error).not.toMatch(/API 返回|无法|请求|未授权|请求被拒绝/);
+  });
+
+  it("translates unknown analyze errors to a generic Russian message and keeps validator errors", async () => {
+    const dir = join(root, "radar", "ru");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "snapshot-2026-10-25T00-00-00-000Z.json"), JSON.stringify({ timestamp: "2026-10-25T00:00:00.000Z", market: "ru", sources: sourceItems }), "utf-8");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("unexpected boom")));
+    const app = createStudioServer({} as never, root);
+    const failed = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(failed.status).toBe(502);
+    const failedBody = await failed.json() as { error: string };
+    expect(failedBody.error).toBe("Не удалось получить ответ от сервиса языковой модели. Попробуйте позже.");
+    expect(failedBody.error).not.toContain("boom");
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "В каталоге 999 произведений." } }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }), { status: 200, headers: { "Content-Type": "application/json" } })));
+    const invalid = await app.request("/api/v1/radar/ru/analyze", { method: "POST" });
+    expect(invalid.status).toBe(502);
+    const invalidBody = await invalid.json() as { error: string };
+    expect(invalidBody.error).toBe("ИИ указал неподтверждённые количественные показатели");
+  });
+
+  it("translates network and timeout errors of Russian source GET routes and snapshot", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")));
+    const app = createStudioServer({} as never, root);
+    for (const path of ["/api/v1/radar/ru/litmarket/genres", "/api/v1/radar/ru/litnet/popular", "/api/v1/radar/ru/author-today/monthly"]) {
+      const res = await app.request(path);
+      expect(res.status).toBe(502);
+      const body = await res.json() as { error: string };
+      expect(body.error).toContain("Не удалось подключиться к источнику");
+      expect(body.error).not.toMatch(/fetch failed|ECONN|无法/);
+    }
+    const snapshot = await app.request("/api/v1/radar/ru/snapshot", { method: "POST" });
+    expect(snapshot.status).toBe(502);
+    const snapshotBody = await snapshot.json() as { error: string; sources: Array<{ error: string }> };
+    expect(snapshotBody.error).toBe("Все российские источники недоступны");
+    for (const source of snapshotBody.sources) {
+      expect(source.error).toContain("Не удалось подключиться к источнику");
+      expect(source.error).not.toContain("fetch failed");
+    }
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("timeout", "TimeoutError")));
+    const timedOut = await app.request("/api/v1/radar/ru/litnet/popular");
+    expect(timedOut.status).toBe(502);
+    const timedOutBody = await timedOut.json() as { error: string };
+    expect(timedOutBody.error).toContain("не ответил вовремя");
+    expect(timedOutBody.error).not.toMatch(/timeout/i);
   });
 });
