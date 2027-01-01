@@ -6360,11 +6360,16 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
     }
     const snapshot = { timestamp: new Date().toISOString(), market: "ru", sources: observations };
     const directory = join(root, "radar", "ru");
+    const fileName = `snapshot-${radarTimestampForFilename(snapshot.timestamp)}.json`;
+    const targetPath = join(directory, fileName);
+    const tempPath = join(directory, `.${fileName}.${randomUUID()}.tmp`);
     try {
       await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, `snapshot-${radarTimestampForFilename(snapshot.timestamp)}.json`), JSON.stringify(snapshot, null, 2), "utf-8");
+      await writeFile(tempPath, JSON.stringify(snapshot, null, 2), "utf-8");
+      await rename(tempPath, targetPath);
       return c.json(snapshot);
     } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => {});
       return c.json({ error: `Не удалось сохранить снимок: ${String(error)}` }, 500);
     }
   });
@@ -6386,14 +6391,38 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
   app.post("/api/v1/radar/ru/analyze", async (c) => {
     try {
       const directory = join(root, "radar", "ru");
-      const files = (await readdir(directory)).filter((name) => /^snapshot-[\dTZ-]+\.json$/.test(name)).sort().reverse();
-      if (!files.length) return c.json({ error: "Сначала сохраните снимок российского рынка" }, 400);
-      const snapshots = await Promise.all(files.slice(0, 2).map(async (name) => JSON.parse(await readFile(join(directory, name), "utf-8"))));
-      const current = snapshots[0] as { timestamp: string; sources: Array<{ source: string; status: string; items: unknown[] }> };
-      const previous = snapshots[1] as typeof current | undefined;
-      if (!Array.isArray(current.sources) || !current.sources.some((source) => source.status === "ok" && Array.isArray(source.items) && source.items.length > 0)) {
-        return c.json({ error: "В снимке нет данных для аналитического отчёта" }, 422);
+      let allFiles: string[] = [];
+      try {
+        allFiles = await readdir(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      const files = allFiles.filter((name) => /^snapshot-[\dTZ-]+\.json$/.test(name)).sort().reverse();
+      if (!files.length) return c.json({ error: "Сначала сохраните снимок российского рынка" }, 400);
+      type RuSnapshot = { timestamp: string; sources: Array<{ source: string; status: string; items: unknown[] }> };
+      const isRuSnapshot = (value: unknown): value is RuSnapshot => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const entry = value as Record<string, unknown>;
+        if (typeof entry.timestamp !== "string" || !Array.isArray(entry.sources)) return false;
+        return entry.sources.every((source) => {
+          if (!source || typeof source !== "object" || Array.isArray(source)) return false;
+          const item = source as Record<string, unknown>;
+          return typeof item.source === "string" && typeof item.status === "string" && Array.isArray(item.items);
+        });
+      };
+      let current: RuSnapshot | undefined;
+      for (const name of files) {
+        try {
+          const parsed = JSON.parse(await readFile(join(directory, name), "utf-8")) as unknown;
+          if (!isRuSnapshot(parsed)) continue;
+          if (!parsed.sources.some((source) => source.status === "ok" && Array.isArray(source.items) && source.items.length > 0)) continue;
+          current = parsed;
+          break;
+        } catch {
+          // Corrupted or partially written snapshot — try the next one.
+        }
+      }
+      if (!current) return c.json({ error: "В снимке нет данных для аналитического отчёта" }, 422);
       const data = current.sources.map((source) => ({ source: source.source, status: source.status,
         items: source.status === "ok" ? source.items.slice(0, source.source === "litmarket" ? 20 : 8).map((item) => {
           if (!item || typeof item !== "object") return null;
@@ -6403,15 +6432,18 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
             : { title: entry.title, author: entry.author, rank: entry.rank, metric: entry.metric, url: entry.url };
         }) : [] }));
       const config = await loadCurrentProjectConfig();
-      const response = await withTimeout(chatCompletion(createLLMClient(config.llm), config.llm.model, [{
-        role: "user",
-        content: `Составь на русском отчёт НЕ БОЛЕЕ 180 слов. Только проверяемые факты из JSON, ограничения, отдельно гипотезы и идеи авторам. Не выдумывай продажи, выручку, просмотры, спрос, динамику и ссылки. Количество книг — предложение; позиции — не продажи. Укажи 1–2 URL из JSON. Не пересказывай все записи. Дата: ${current.timestamp}. Данные: ${JSON.stringify(data)}`,
-      }], { maxTokens: 6000, retry: false }), 90_000, "Russian market analysis");
-      const urls = new Set<string>();
-      for (const source of data) for (const item of source.items) {
-        if (item && typeof item.url === "string") urls.add(item.url);
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => controller.abort(new Error("Russian market analysis timed out")), 90_000);
+      let response;
+      try {
+        response = await withTimeout(chatCompletion(createLLMClient(config.llm), config.llm.model, [{
+          role: "user",
+          content: `Составь на русском отчёт НЕ БОЛЕЕ 180 слов. Только проверяемые факты из JSON, ограничения, отдельно гипотезы и идеи авторам. Не выдумывай продажи, выручку, просмотры, спрос, динамику и ссылки. Количество книг — предложение; позиции — не продажи. Укажи 1–2 URL из JSON. Не пересказывай все записи. Дата: ${current.timestamp}. Данные: ${JSON.stringify(data)}`,
+        }], { maxTokens: 6000, retry: false, signal: controller.signal }), 90_000, "Russian market analysis");
+      } finally {
+        clearTimeout(timeoutTimer);
       }
-      const report = validateRussianMarketReport(response.content, urls);
+      const report = validateRussianMarketReport(response.content, { timestamp: current.timestamp, data });
       return c.json({ report, model: config.llm.model, timestamp: current.timestamp });
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 502);
